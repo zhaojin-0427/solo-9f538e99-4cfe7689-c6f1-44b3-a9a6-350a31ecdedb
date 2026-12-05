@@ -742,6 +742,12 @@ def report_scan(scan_id: int, pic_frames: list[int], sound_frames: list[int], fa
         for frame in sorted(pic_set):
             if _insert_read(conn, scan["order_id"], "pic", frame, "scan", scan_id):
                 new_pic += 1
+            # Per-pass evidence: record the report verbatim even when the
+            # frame was already in the deduped reads ledger (a 重读).
+            conn.execute(
+                "INSERT OR IGNORE INTO scan_pic_frames (scan_id, frame_no) VALUES (?, ?)",
+                (scan_id, frame),
+            )
         for frame in sorted(sound_set):
             if _insert_read(conn, scan["order_id"], "sound", frame, "scan", scan_id):
                 new_sound += 1
@@ -791,3 +797,580 @@ def report_scan(scan_id: int, pic_frames: list[int], sound_frames: list[int], fa
             (json.dumps(receipt, ensure_ascii=False), scan_id),
         )
     return receipt
+
+
+# ---------------------------------------------------------------------------
+# 校样单 (before/after same-frame comparison sheets)
+# ---------------------------------------------------------------------------
+#
+# A proof sheet names one 返扫单 (order), one workshop sheet number and two
+# disjoint groups of 趟 (scans): the 调光前 (before) group and the 调光后
+# (after) group, 1..8 passes each.  A sample pair is a *picture frame number*
+# that was actually reported as read by at least one pass in each group and
+# that belongs to a shot.  The selection must satisfy:
+#
+#   * each shot contributes at most one pair (one sampled frame);
+#   * each pass is used by at most one pair;
+#   * the number of sampled shots is maximal.
+#
+# Because every pair consumes one before-pass and one after-pass and each
+# group holds at most eight passes, an exact bit-mask DP over the two pass
+# masks solves the optimisation (no greedy first-fit trap).  The issued
+# table is persisted verbatim and never recomputed: same sheet number with
+# the same two groups replays the original table, and later reports or a
+# process restart do not change the sample.
+
+
+@dataclass(frozen=True)
+class ProofChoice:
+    shot_code: str
+    shot_order: int          # pic_start, for stable film-order output
+    frame_no: int
+    before_seq: int
+    after_seq: int
+    before_scan_id: int
+    after_scan_id: int
+
+
+def maximize_proof_pairs(
+    shot_options: list[list[tuple[int, int, ProofChoice]]],
+) -> list[ProofChoice]:
+    """Exact maximum-cardinality selection over per-shot options.
+
+    ``shot_options[i]`` is the list of feasible choices for shot ``i`` as
+    ``(before_bit, after_bit, choice)``; picking one consumes the two passes
+    named by its bits.  State ``(used_before_mask, used_after_mask)`` is
+    reachable exactly when the two masks have equal popcount (each selected
+    pair adds one bit to each side), so the objective is the mask popcount.
+    """
+    dp: set[tuple[int, int]] = {(0, 0)}
+    transitions: list[dict[tuple[int, int], tuple[tuple[int, int], tuple[int, int, ProofChoice]]]] = []
+
+    for options in shot_options:
+        new_dp = set(dp)  # skip this shot
+        layer: dict[tuple[int, int], tuple[tuple[int, int], tuple[int, int, ProofChoice]]] = {}
+        for bm, am in sorted(dp):
+            for bbit, abit, choice in options:
+                if bm & bbit or am & abit:
+                    continue
+                nxt = (bm | bbit, am | abit)
+                new_dp.add(nxt)
+                # Options are sorted deterministically; keep the first path.
+                layer.setdefault(nxt, ((bm, am), (bbit, abit, choice)))
+        dp = new_dp
+        transitions.append(layer)
+
+    if not dp:
+        return []
+
+    best = max(dp, key=lambda st: (st[0].bit_count(), st[0], st[1]))
+    chosen: list[ProofChoice] = []
+    state = best
+    for i in range(len(shot_options) - 1, -1, -1):
+        record = transitions[i].get(state)
+        if record is not None:
+            prev_state, (_bbit, _abit, choice) = record
+            chosen.append(choice)
+            state = prev_state
+        # No record: shot i was skipped and the state carries forward.
+
+    chosen.sort(key=lambda c: (c.shot_order, c.shot_code, c.frame_no))
+    return chosen
+
+
+def _resolve_pass_group(
+    conn: sqlite3.Connection,
+    order_id: int,
+    refs: list[int],
+    label: str,
+) -> list[sqlite3.Row]:
+    """Resolve requested 趟号 to scans of the order.
+
+    A ref is first interpreted as the order-local ``seq`` (the workshop
+    趟号 shown as 第 N 趟); if no seq matches it falls back to the global
+    scan ``id`` so clients that only know the scan id still work.
+    """
+    scans = list(
+        conn.execute(
+            "SELECT * FROM scans WHERE order_id = ? ORDER BY seq, id",
+            (order_id,),
+        )
+    )
+    by_seq = {int(s["seq"]): s for s in scans}
+    by_id = {int(s["id"]): s for s in scans}
+
+    resolved: list[sqlite3.Row] = []
+    seen_scan_ids: set[int] = set()
+    for raw in refs:
+        ref = int(raw)
+        scan = by_seq.get(ref)
+        if scan is None:
+            scan = by_id.get(ref)
+        if scan is None:
+            raise ApiError(
+                422,
+                "PASS_NOT_IN_ORDER",
+                f"{label}组趟号 {ref} 不属于返扫单 {order_id}，请填该单已领趟的趟号",
+                {
+                    "group": label,
+                    "ref": ref,
+                    "order_id": order_id,
+                    "available_seqs": [int(s["seq"]) for s in scans],
+                    "available_scan_ids": [int(s["id"]) for s in scans],
+                },
+            )
+        scan_id = int(scan["id"])
+        if scan_id in seen_scan_ids:
+            raise ApiError(
+                422,
+                "PASS_GROUP_DUPLICATE",
+                f"{label}组中趟号 {ref} 重复解析到同一趟（第 {scan['seq']} 趟）",
+                {"group": label, "ref": ref, "scan_id": scan_id},
+            )
+        seen_scan_ids.add(scan_id)
+        resolved.append(scan)
+    return resolved
+
+
+def _pic_frames_by_scan(
+    conn: sqlite3.Connection, scan_ids: list[int]
+) -> dict[int, set[int]]:
+    """Picture frames reported by each pass.
+
+    Primary evidence is the per-pass ``scan_pic_frames`` table (every report,
+    including re-reads).  The deduped legacy ``reads`` ledger is unioned in
+    with its first-writer ``scan_id`` attribution so databases written by
+    the old code still contribute the reads they recorded.
+    """
+    out: dict[int, set[int]] = {sid: set() for sid in scan_ids}
+    if not scan_ids:
+        return out
+    placeholders = ",".join("?" for _ in scan_ids)
+    for row in conn.execute(
+        f"SELECT scan_id, frame_no FROM scan_pic_frames WHERE scan_id IN ({placeholders})",
+        scan_ids,
+    ):
+        out.setdefault(int(row["scan_id"]), set()).add(int(row["frame_no"]))
+    for row in conn.execute(
+        f"""
+        SELECT scan_id, frame_no FROM reads
+         WHERE path = 'pic' AND scan_id IS NOT NULL
+           AND scan_id IN ({placeholders})
+        """,
+        scan_ids,
+    ):
+        out.setdefault(int(row["scan_id"]), set()).add(int(row["frame_no"]))
+    return out
+
+
+def _pass_ref_view(scan: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "scan_id": int(scan["id"]),
+        "seq": int(scan["seq"]),
+        "status": scan["status"],
+        "pic_range": [scan["pic_start"], scan["pic_end"]],
+        "pic_read_count": scan["pic_read_count"],
+        "reported_at": scan["reported_at"],
+        "pending": scan["status"] == "open",
+    }
+
+
+def _proof_pair_view(choice: ProofChoice, index: int) -> dict[str, Any]:
+    return {
+        "index": index,
+        "shot_code": choice.shot_code,
+        "frame_no": choice.frame_no,
+        "before_pass_seq": choice.before_seq,
+        "after_pass_seq": choice.after_seq,
+        "before_scan_id": choice.before_scan_id,
+        "after_scan_id": choice.after_scan_id,
+        "workstation_pick": {
+            "shot_code": choice.shot_code,
+            "frame_no": choice.frame_no,
+            "before_pass": f"第 {choice.before_seq} 趟",
+            "after_pass": f"第 {choice.after_seq} 趟",
+        },
+    }
+
+
+def _proof_options_for_shots(
+    shots: list[sqlite3.Row],
+    before_scans: list[sqlite3.Row],
+    after_scans: list[sqlite3.Row],
+    frames_by_scan: dict[int, set[int]],
+) -> list[list[tuple[int, int, ProofChoice]]]:
+    options_by_shot: list[list[tuple[int, int, ProofChoice]]] = []
+    for shot in shots:
+        lo = int(shot["pic_start"])
+        hi = int(shot["pic_end"])
+        options: list[tuple[int, int, ProofChoice]] = []
+        for bi, before in enumerate(before_scans):
+            before_frames = frames_by_scan.get(int(before["id"]), set())
+            if not before_frames:
+                continue
+            for ai, after in enumerate(after_scans):
+                after_frames = frames_by_scan.get(int(after["id"]), set())
+                if not after_frames:
+                    continue
+                common = sorted(f for f in (before_frames & after_frames) if lo <= f <= hi)
+                if not common:
+                    continue
+                frame_no = common[0]  # deterministic concrete frame for the (shot, passes)
+                options.append(
+                    (
+                        1 << bi,
+                        1 << ai,
+                        ProofChoice(
+                            shot_code=str(shot["code"]),
+                            shot_order=lo,
+                            frame_no=frame_no,
+                            before_seq=int(before["seq"]),
+                            after_seq=int(after["seq"]),
+                            before_scan_id=int(before["id"]),
+                            after_scan_id=int(after["id"]),
+                        ),
+                    )
+                )
+        options.sort(
+            key=lambda opt: (
+                opt[2].before_seq,
+                opt[2].after_seq,
+                opt[2].frame_no,
+                opt[2].shot_code,
+            )
+        )
+        options_by_shot.append(options)
+    return options_by_shot
+
+
+def open_proof_sheet(
+    order_id: int,
+    sheet_no: str,
+    before_refs: list[int],
+    after_refs: list[int],
+    pending_mode: str = "open",
+) -> dict[str, Any]:
+    """Open (or idempotently re-collect) a proof sheet.
+
+    Returns a public response dict carrying ``_http_status`` (popped by the
+    route).  Outcomes that do not issue a sheet (``pending_reports`` /
+    ``no_pairs``) are never persisted, so the sheet number stays reusable.
+    """
+    sheet_no = str(sheet_no).strip()
+    if not sheet_no:
+        raise ApiError(422, "INVALID_SHEET_NO", "校样单号不能为空")
+    if pending_mode not in ("open", "wait"):
+        raise ApiError(422, "INVALID_PENDING_MODE", "pending_mode 只支持 open 或 wait")
+
+    with db.tx() as conn:
+        order = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if order is None:
+            raise ApiError(404, "ORDER_NOT_FOUND", f"返扫单 {order_id} 不存在")
+
+        existing = conn.execute(
+            "SELECT * FROM proof_sheets WHERE sheet_no = ?", (sheet_no,)
+        ).fetchone()
+        if existing is not None:
+            if int(existing["order_id"]) != order_id:
+                raise ApiError(
+                    409,
+                    "SHEET_NO_TAKEN",
+                    f"校样单号 {sheet_no} 已开在返扫单 {existing['order_id']} 上，不能跨单使用",
+                    {"sheet_no": sheet_no, "order_id": int(existing["order_id"])},
+                )
+            stored_before = [int(x) for x in json.loads(existing["before_refs"])]
+            stored_after = [int(x) for x in json.loads(existing["after_refs"])]
+            if sorted(stored_before) == sorted(before_refs) and sorted(stored_after) == sorted(after_refs):
+                # 同号同组重领：原表，不重算、不换样。
+                body = json.loads(existing["result_json"])
+                body["recollect"] = True
+                body["_http_status"] = 200
+                return body
+            raise ApiError(
+                409,
+                "PROOF_SHEET_GROUP_MISMATCH",
+                f"校样单号 {sheet_no} 已用原两组趟号开单；同号改组退回，请换单号或沿用原两组重领",
+                {
+                    "sheet_no": sheet_no,
+                    "sheet_id": int(existing["id"]),
+                    "stored_groups": {"before": stored_before, "after": stored_after},
+                    "requested_groups": {"before": list(before_refs), "after": list(after_refs)},
+                },
+            )
+
+        before_scans = _resolve_pass_group(conn, order_id, list(before_refs), "前组(调光前)")
+        after_scans = _resolve_pass_group(conn, order_id, list(after_refs), "后组(调光后)")
+
+        before_ids = {int(s["id"]) for s in before_scans}
+        after_ids = {int(s["id"]) for s in after_scans}
+        overlap_ids = before_ids & after_ids
+        if overlap_ids:
+            overlap_scans = [s for s in (*before_scans, *after_scans) if int(s["id"]) in overlap_ids]
+            raise ApiError(
+                422,
+                "PASS_GROUPS_OVERLAP",
+                "前后两组不能包含同一趟",
+                {
+                    "overlap_scan_ids": sorted(overlap_ids),
+                    "overlap_seqs": sorted({int(s["seq"]) for s in overlap_scans}),
+                },
+            )
+
+        all_scans = [*before_scans, *after_scans]
+        pending_scans = [s for s in all_scans if s["status"] == "open"]
+        pending_views = [_pass_ref_view(s) for s in pending_scans]
+
+        groups_view = {
+            "before": [_pass_ref_view(s) for s in before_scans],
+            "after": [_pass_ref_view(s) for s in after_scans],
+        }
+        base: dict[str, Any] = {
+            "sheet_no": sheet_no,
+            "order_id": order_id,
+            "reel_code": order["reel_code"],
+            "created_at": _now(),
+            "groups": groups_view,
+            "requested_passes": {"before": list(before_refs), "after": list(after_refs)},
+            "pending_passes": pending_views,
+            "pending_count": len(pending_views),
+        }
+
+        # 有趟未回报且调用方选择“只列待报趟”：不开单，返回待报清单。
+        if pending_scans and pending_mode == "wait":
+            base.update(
+                {
+                    "status": "pending_reports",
+                    "issued": False,
+                    "recollect": False,
+                    "pair_count": 0,
+                    "pairs": [],
+                    "reason_code": "PENDING_PASSES",
+                    "message": (
+                        f"所选两组中还有 {len(pending_scans)} 趟未回报，"
+                        "请修复师待回报后用同一校样单号与相同两组趟号再次开单；"
+                        "也可用 pending_mode=open 按已报结果先开单。"
+                    ),
+                    "sheet_no_reusable": True,
+                    "_http_status": 200,
+                }
+            )
+            return base
+
+        scan_ids = [int(s["id"]) for s in all_scans]
+        frames_by_scan = _pic_frames_by_scan(conn, scan_ids)
+        shots = list(
+            conn.execute(
+                "SELECT * FROM shots WHERE order_id = ? ORDER BY pic_start, id",
+                (order_id,),
+            )
+        )
+        options_by_shot = _proof_options_for_shots(
+            shots, before_scans, after_scans, frames_by_scan
+        )
+        choices = maximize_proof_pairs(options_by_shot)
+
+        before_union: set[int] = set()
+        after_union: set[int] = set()
+        for scan in before_scans:
+            before_union |= frames_by_scan.get(int(scan["id"]), set())
+        for scan in after_scans:
+            after_union |= frames_by_scan.get(int(scan["id"]), set())
+        common_all = before_union & after_union
+        shot_ranges = [(int(s["pic_start"]), int(s["pic_end"])) for s in shots]
+        common_in_shots = {
+            f for f in common_all if any(lo <= f <= hi for lo, hi in shot_ranges)
+        }
+        candidate_shots = [
+            str(shots[i]["code"]) for i, opts in enumerate(options_by_shot) if opts
+        ]
+
+        if not choices:
+            # 凑不出一对：说明原因，且不落库 —— 校样单号可再用。
+            if len(pending_scans) == len(all_scans):
+                reason_code = "NO_PASS_REPORTED"
+                message = "所选前后两组趟次均未回报，没有任何实报读成的画格可供配对。"
+            elif not common_in_shots:
+                if common_all:
+                    reason_code = "COMMON_FRAME_OUTSIDE_SHOT"
+                    message = (
+                        f"两组有 {len(common_all)} 个同号画格都读成，但都落在镜头画幅之外"
+                        "（扫幅过桥格），不能作为镜头对照样片。"
+                    )
+                else:
+                    reason_code = "NO_COMMON_REPORTED_FRAME"
+                    message = (
+                        "两组已回报趟次中没有同一个画格号在前后两侧都实报读成；"
+                        "请核对两组趟号或待相关趟回报后再开单。"
+                    )
+            else:  # pragma: no cover - 有候选就必有最优解
+                reason_code = "NO_MATCH"
+                message = "未能配出对照样片。"
+            base.update(
+                {
+                    "status": "no_pairs",
+                    "issued": False,
+                    "recollect": False,
+                    "pair_count": 0,
+                    "pairs": [],
+                    "reason_code": reason_code,
+                    "message": message,
+                    "diagnostics": {
+                        "order_shot_count": len(shots),
+                        "candidate_shot_codes": candidate_shots,
+                        "common_pic_frames_between_groups": sorted(common_all),
+                        "common_frames_inside_shots": sorted(common_in_shots),
+                        "reported_pass_count": {
+                            "before": sum(1 for s in before_scans if s["status"] != "open"),
+                            "after": sum(1 for s in after_scans if s["status"] != "open"),
+                        },
+                        "pending_pass_seqs": [int(s["seq"]) for s in pending_scans],
+                    },
+                    "sheet_no_reusable": True,
+                    "hint": "本单未占用校样单号；补充回报或调整两组趟号后可用同一单号重新开单。",
+                    "_http_status": 200,
+                }
+            )
+            return base
+
+        pairs_view = [_proof_pair_view(c, i) for i, c in enumerate(choices, start=1)]
+        body = dict(base)
+        body.update(
+            {
+                "status": "issued",
+                "issued": True,
+                "recollect": False,
+                "frozen": True,
+                "pair_count": len(pairs_view),
+                "max_sampled_shots": len(pairs_view),
+                "pairs": pairs_view,
+                "optimization": {
+                    "objective": "入样镜头数最多",
+                    "constraints": ["每个镜头最多取一对", "每趟最多取一对", "前后两组不重叠"],
+                    "method": "两组各 1~8 趟，按趟位掩码做精确最大配对（非贪心）",
+                },
+                "note": (
+                    "样表已冻结：同单号同两组重领返回原表；后续新回报与服务重启均不换样。"
+                    + (
+                        f" 仍有 {len(pending_views)} 趟未回报（见 pending_passes），"
+                        "本次仅按已报结果开单。"
+                        if pending_views
+                        else ""
+                    )
+                ),
+                "_http_status": 201,
+            }
+        )
+
+        conn.execute(
+            """
+            INSERT INTO proof_sheets
+                (sheet_no, order_id, before_refs, after_refs, before_scan_ids,
+                 after_scan_ids, pending_refs, pair_count, status, result_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'issued', ?, ?)
+            """,
+            (
+                sheet_no,
+                order_id,
+                json.dumps(list(before_refs)),
+                json.dumps(list(after_refs)),
+                json.dumps([int(s["id"]) for s in before_scans]),
+                json.dumps([int(s["id"]) for s in after_scans]),
+                json.dumps([int(s["seq"]) for s in pending_scans]),
+                len(pairs_view),
+                json.dumps({k: v for k, v in body.items() if k != "_http_status"}, ensure_ascii=False),
+                body["created_at"],
+            ),
+        )
+        sheet_id = int(
+            conn.execute("SELECT id FROM proof_sheets WHERE sheet_no = ?", (sheet_no,)).fetchone()["id"]
+        )
+        for pair in pairs_view:
+            conn.execute(
+                """
+                INSERT INTO proof_pairs
+                    (sheet_id, pair_index, shot_code, frame_no,
+                     before_seq, after_seq, before_scan_id, after_scan_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sheet_id,
+                    pair["index"],
+                    pair["shot_code"],
+                    pair["frame_no"],
+                    pair["before_pass_seq"],
+                    pair["after_pass_seq"],
+                    pair["before_scan_id"],
+                    pair["after_scan_id"],
+                ),
+            )
+        body["sheet_id"] = sheet_id
+        return body
+
+
+def get_proof_sheet(sheet_no: str) -> dict[str, Any]:
+    conn = db.connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM proof_sheets WHERE sheet_no = ?", (sheet_no,)
+        ).fetchone()
+        if row is None:
+            raise ApiError(
+                404,
+                "PROOF_SHEET_NOT_FOUND",
+                f"校样单号 {sheet_no} 不存在；凑不成对的开单不保留单号记录",
+            )
+        body = json.loads(row["result_json"])
+        body["retrieved"] = True
+        return body
+    finally:
+        conn.close()
+
+
+def get_order_proof_sheet(order_id: int, sheet_no: str) -> dict[str, Any]:
+    conn = db.connect()
+    try:
+        order = conn.execute("SELECT id FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if order is None:
+            raise ApiError(404, "ORDER_NOT_FOUND", f"返扫单 {order_id} 不存在")
+        row = conn.execute(
+            "SELECT * FROM proof_sheets WHERE sheet_no = ?", (sheet_no,)
+        ).fetchone()
+        if row is None or int(row["order_id"]) != order_id:
+            raise ApiError(
+                404,
+                "PROOF_SHEET_NOT_FOUND",
+                f"返扫单 {order_id} 下没有校样单号 {sheet_no}",
+            )
+        body = json.loads(row["result_json"])
+        body["retrieved"] = True
+        return body
+    finally:
+        conn.close()
+
+
+def list_proof_sheets(order_id: int) -> dict[str, Any]:
+    conn = db.connect()
+    try:
+        order = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if order is None:
+            raise ApiError(404, "ORDER_NOT_FOUND", f"返扫单 {order_id} 不存在")
+        rows = conn.execute(
+            "SELECT * FROM proof_sheets WHERE order_id = ? ORDER BY id", (order_id,)
+        ).fetchall()
+        sheets = []
+        for row in rows:
+            sheets.append(
+                {
+                    "sheet_no": row["sheet_no"],
+                    "sheet_id": int(row["id"]),
+                    "status": row["status"],
+                    "pair_count": row["pair_count"],
+                    "before_passes": [int(x) for x in json.loads(row["before_refs"])],
+                    "after_passes": [int(x) for x in json.loads(row["after_refs"])],
+                    "pending_passes": [int(x) for x in json.loads(row["pending_refs"])],
+                    "created_at": row["created_at"],
+                }
+            )
+        return {"order_id": order_id, "reel_code": order["reel_code"], "sheets": sheets}
+    finally:
+        conn.close()
